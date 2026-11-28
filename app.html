@@ -40,6 +40,7 @@
       <div class="account-switch">
         <select id="account-select"></select>
         <button id="new-account-btn" class="btn btn-ghost btn-sm">New account</button>
+        <span id="sync-pill" class="sync-pill hidden"></span>
       </div>
       <div class="topbar-balance">
         <span class="topbar-balance-label">Balance</span>
@@ -209,6 +210,19 @@
         </div>
       </div>
 
+      <div id="open-positions-panel" class="panel hidden">
+        <div class="panel-header"><h2>Open positions</h2><span id="open-positions-note" class="panel-note"></span></div>
+        <div class="table-wrap">
+          <table class="data-table" id="open-positions-table">
+            <thead>
+              <tr><th>Pair</th><th>Dir</th><th>Lots</th><th>Entry</th><th>Stop</th><th>Target</th><th>Floating</th><th>At risk</th><th>R now</th><th>Flags</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p id="open-positions-empty" class="empty-hint hidden">No open positions.</p>
+      </div>
+
       <div id="plan-body" class="hidden">
         <div id="plan-signal" class="signal"></div>
 
@@ -224,9 +238,10 @@
               <div class="ticket-cell"><span class="strip-label">Win / loss</span><span id="ticket-pl" class="ticket-value">—</span><span class="kpi-hint">at the planned risk</span></div>
             </div>
             <div class="pipvalue-row">
+              <select id="plan-pair-select" class="hidden" style="width: auto;"></select>
               <label class="field-label" for="plan-pip-value" style="margin: 0;">Pip value ($ per pip per 1.00 lot)</label>
               <input type="number" id="plan-pip-value" step="0.1" min="0.1" value="10" />
-              <span class="kpi-hint">10 for EURUSD, GBPUSD, AUDUSD, NZDUSD. For other pairs, read it from MT5 (Market Watch → Specification → tick value).</span>
+              <span id="pip-hint" class="kpi-hint">10 for EURUSD, GBPUSD, AUDUSD, NZDUSD. For other pairs, read it from MT5 (Market Watch → Specification → tick value), or connect MT5 and pick the pair.</span>
             </div>
           </div>
 
@@ -272,6 +287,17 @@
 
     <!-- TRADE LOG VIEW -->
     <section id="view-trade-log" class="view hidden">
+
+      <div id="needs-journal-panel" class="panel hidden">
+        <div class="panel-header"><h2>Needs journal</h2><span id="needs-journal-note" class="panel-note"></span></div>
+        <p class="panel-note" style="margin: 0 0 0.75rem;">Trades synced from MT5 that have no setup yet. Tag them in a few seconds; "Skip" keeps them untagged.</p>
+        <div class="table-wrap">
+          <table class="data-table" id="needs-journal-table">
+            <thead><tr><th>#</th><th>Date</th><th>Pair</th><th>Dir</th><th>P&amp;L</th><th>Setup</th><th>Note</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
 
       <div class="panel">
         <div class="panel-header">
@@ -455,7 +481,7 @@
             <thead>
               <tr>
                 <th>#</th><th>Date</th><th>Pair</th><th>Dir</th><th>SL pips</th><th>Result</th>
-                <th>Pips</th><th>Risk %</th><th>Units</th><th>P&amp;L</th><th>Balance</th><th>Rules</th><th></th>
+                <th>Pips</th><th>Risk %</th><th>Units</th><th>P&amp;L</th><th>Balance</th><th>Session</th><th>Rules</th><th></th>
               </tr>
             </thead>
             <tbody></tbody>
@@ -480,6 +506,36 @@
             <span class="panel-note">Editing this recalculates every logged trade's running balance to match.</span>
           </div>
         </div>
+      </div>
+
+      <div id="connector-panel" class="panel">
+        <div class="panel-header">
+          <h2>MT5 connector</h2>
+          <span class="panel-note">Read-only: it cannot place, change or close trades</span>
+        </div>
+        <div id="connector-status" class="connector-status"></div>
+
+        <div class="strip-label" style="margin-top: 1rem;">Endpoint URL</div>
+        <div class="copy-row"><code id="connector-url"></code><button id="connector-copy-url" type="button" class="btn btn-ghost btn-sm">Copy</button></div>
+
+        <ol class="connector-steps">
+          <li>Create a token below (one per terminal).</li>
+          <li>In MT5: Tools → Options → Expert Advisors → tick <em>Allow WebRequest for listed URL</em> and add the endpoint URL above.</li>
+          <li>File → Open Data Folder → <code>MQL5/Experts</code>: copy <code>CliffFxSync.mq5</code> there, open it in MetaEditor and press F7 to compile. Attach it to any chart.</li>
+          <li>In the EA's inputs paste the token. The Algo Trading button must be on for the EA to run; the EA itself contains no trading functions.</li>
+        </ol>
+
+        <div class="strip-label" style="margin-top: 1rem;">Terminals</div>
+        <ul id="connector-devices" class="audit"></ul>
+        <div class="device-create">
+          <input type="text" id="connector-device-label" placeholder="Label, e.g. Home PC" />
+          <button id="connector-create-btn" type="button" class="btn btn-primary btn-sm">Create token</button>
+        </div>
+        <div id="connector-token-box" class="token-box hidden">
+          <div class="strip-label">Copy this token now — it is shown once and stored only as a hash</div>
+          <div class="copy-row"><code id="connector-token"></code><button id="connector-copy-token" type="button" class="btn btn-ghost btn-sm">Copy</button></div>
+        </div>
+        <p id="connector-error" class="form-error hidden"></p>
       </div>
 
       <div class="panel">

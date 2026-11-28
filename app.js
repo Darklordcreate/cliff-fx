@@ -9,6 +9,10 @@ let equityChart = null;
 let drawdownChart = null;
 let currentPlanState = null;   // result of SizingEngine.evaluatePlan for the selected account
 let planPaceChart = null;
+let currentSyncStatus = null;    // latest heartbeat from the MT5 connector (fx_sync_status)
+let currentOpenPositions = [];   // live open positions from MT5
+let currentDevices = [];         // terminals allowed to sync
+let syncTimer = null;
 let equityMode = 'balance';   // 'balance' | 'performance'
 let equityRange = 'ALL';      // '1W' | '1M' | 'ALL'
 
@@ -32,6 +36,7 @@ async function init() {
   wireXlsxImportPanel();
   wireChartControls();
   wirePlan();
+  wireConnector();
 
   // This page (app.html) only ever renders authenticated content. If
   // there's no session — direct navigation, a stale bookmark, whatever —
@@ -48,6 +53,7 @@ async function init() {
 
   try {
     await enterApp();
+    syncTimer = setInterval(pollSync, 30000);
   } catch (err) {
     console.error('Failed to load account data:', err);
     showToast('Something went wrong loading your account — try refreshing.', true);
@@ -161,10 +167,14 @@ async function selectAccount(accountId) {
   // Each section renders independently — a failure in one (e.g. a
   // blocked chart library) must never prevent the others from showing,
   // and especially must never hide that a trade actually did save.
+  try { await loadSyncData(accountId); } catch (err) { console.error('Sync data failed to load:', err); }
   try { currentPlanState = computePlanState(); } catch (err) { console.error('Plan evaluation failed:', err); currentPlanState = null; }
 
   runSafely('settings form', renderSettingsForm);
   runSafely('plan', renderPlan);
+  runSafely('open positions', renderOpenPositions);
+  runSafely('sync status', () => { renderSyncPill(); renderConnector(); });
+  runSafely('needs journal', renderNeedsJournal);
   runSafely('dashboard', renderDashboard);
   runSafely('trade log', renderTradeLog);
 }
@@ -531,7 +541,7 @@ function renderPlan() {
   if (!started) return;
 
   runSafely('plan signal', () => renderPlanSignal(st));
-  runSafely('plan ticket', () => renderPlanTicket(st));
+  runSafely('plan ticket', () => { renderPlanTicket(st); renderPairSelect(); });
   runSafely('plan week', () => renderPlanWeek(st));
   runSafely('plan road', () => renderPlanRoad(st));
   runSafely('plan gate', () => renderPlanGate(st));
@@ -830,12 +840,269 @@ function wirePlan() {
   document.getElementById('plan-save-btn').addEventListener('click', () => savePlanConfig(false));
   document.getElementById('plan-restart-btn').addEventListener('click', () => savePlanConfig(true));
 
+  const pairSel = document.getElementById('plan-pair-select');
+  pairSel.addEventListener('change', () => {
+    if (!pairSel.value) return;
+    const pipInput = document.getElementById('plan-pip-value');
+    pipInput.value = pairSel.value;
+    try { localStorage.setItem('cliffPipValue', pipInput.value); } catch (_) { /* storage unavailable */ }
+    if (currentPlanState && currentPlanState.started) runSafely('plan ticket', () => renderPlanTicket(currentPlanState));
+  });
+
   const pip = document.getElementById('plan-pip-value');
   try { const saved = localStorage.getItem('cliffPipValue'); if (saved) pip.value = saved; } catch (_) { /* storage unavailable */ }
   pip.addEventListener('input', () => {
     try { localStorage.setItem('cliffPipValue', pip.value); } catch (_) { /* storage unavailable */ }
     if (currentPlanState && currentPlanState.started) runSafely('plan ticket', () => renderPlanTicket(currentPlanState));
   });
+}
+
+// ---------- MT5 connector ----------
+async function loadSyncData(accountId) {
+  const [st, op, dv] = await Promise.all([
+    supa.from('fx_sync_status').select('*').eq('account_id', accountId).maybeSingle(),
+    supa.from('fx_open_positions').select('*').eq('account_id', accountId).order('opened_at', { ascending: true }),
+    supa.from('fx_sync_devices').select('id, label, created_at, last_seen_at, revoked_at, mt5_login, mt5_server').eq('account_id', accountId).order('created_at', { ascending: false }),
+  ]);
+  currentSyncStatus = st.data || null;
+  currentOpenPositions = op.data || [];
+  currentDevices = dv.data || [];
+}
+
+function syncEndpointUrl() {
+  return `${typeof SUPABASE_URL !== 'undefined' ? SUPABASE_URL : ''}/functions/v1/mt5-sync`;
+}
+
+function agoText(iso) {
+  if (!iso) return 'never';
+  const secs = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  if (secs < 90) return `${secs}s ago`;
+  if (secs < 5400) return `${Math.round(secs / 60)}m ago`;
+  if (secs < 129600) return `${Math.round(secs / 3600)}h ago`;
+  return `${Math.round(secs / 86400)}d ago`;
+}
+
+function gmtLabel(seconds) {
+  const s = Number(seconds) || 0;
+  const sign = s < 0 ? '-' : '+';
+  const h = Math.floor(Math.abs(s) / 3600), m = Math.round((Math.abs(s) % 3600) / 60);
+  return `GMT${sign}${h}${m ? ':' + String(m).padStart(2, '0') : ''}`;
+}
+
+function renderSyncPill() {
+  const pill = document.getElementById('sync-pill');
+  if (!currentSyncStatus) { pill.classList.add('hidden'); return; }
+  const secs = (Date.now() - Date.parse(currentSyncStatus.last_seen_at)) / 1000;
+  const state = secs < 150 ? 'sync-ok' : secs < 900 ? 'sync-warn' : 'sync-off';
+  pill.className = `sync-pill ${state}`;
+  pill.textContent = state === 'sync-ok' ? 'MT5 live' : state === 'sync-warn' ? `MT5 ${agoText(currentSyncStatus.last_seen_at)}` : `MT5 offline · ${agoText(currentSyncStatus.last_seen_at)}`;
+  pill.title = `Last sync ${currentSyncStatus.last_seen_at}`;
+}
+
+function renderConnector() {
+  document.getElementById('connector-url').textContent = syncEndpointUrl();
+  const box = document.getElementById('connector-status');
+  box.innerHTML = '';
+  const cell = (label, value, hint) => {
+    const c = document.createElement('div'); c.className = 'ticket-cell';
+    const l = document.createElement('span'); l.className = 'strip-label'; l.textContent = label;
+    const v = document.createElement('span'); v.className = 'ticket-value'; v.textContent = value;
+    const h = document.createElement('span'); h.className = 'kpi-hint'; h.textContent = hint || '';
+    c.append(l, v, h); box.appendChild(c);
+  };
+  const warn = (text) => { const w = document.createElement('div'); w.className = 'connector-warn'; w.textContent = text; box.appendChild(w); };
+
+  const st = currentSyncStatus;
+  if (!st) {
+    warn('No terminal has connected yet. Follow the steps below, then this panel shows the live status.');
+  } else {
+    const lr = st.last_result || {};
+    const secs = (Date.now() - Date.parse(st.last_seen_at)) / 1000;
+    cell('Last sync', agoText(st.last_seen_at), `${st.ea_version || 'EA'} · account ${st.mt5_login || '?'} · ${st.mt5_server || ''}`);
+    cell('Broker time vs UTC', `${(st.broker_time || '').slice(11, 16)} vs ${(st.utc_time || '').slice(11, 16)}`, `broker is ${gmtLabel(st.server_offset_seconds)}; sessions are computed from UTC`);
+    const sessionNow = SizingEngine.sessionForUTC(new Date());
+    cell('Session now', sessionNow || '—', 'New York killzone hours (editable in sizingEngine.js)');
+    const diff = lr.balance && lr.balance.diff !== null && lr.balance.diff !== undefined ? Number(lr.balance.diff) : null;
+    cell('MT5 balance', st.balance !== null && st.balance !== undefined ? formatMoney(st.balance) : '—',
+      diff === null ? '' : Math.abs(diff) <= 0.02 ? 'matches your ledger' : `your ledger is ${formatMoney(Math.abs(diff))} ${diff > 0 ? 'below' : 'above'} MT5`);
+    cell('Last sync result', `${lr.inserted ?? 0} new · ${lr.adopted ?? 0} linked`,
+      `${lr.skipped_existing ?? 0} already stored${lr.skipped_older ? ` · ${lr.skipped_older} older skipped` : ''}${lr.rejected ? ` · ${lr.rejected} rejected` : ''}`);
+
+    if (secs > 900) warn(`No sync for ${agoText(st.last_seen_at).replace(' ago', '')}. Is MT5 running with the EA attached and Algo Trading on?`);
+    if (st.offset_agrees === false) warn("The PC's own time-zone setting disagrees with the broker offset measured against real UTC. Sessions use the measured offset; check the PC's clock and time zone.");
+    if (Math.abs(st.clock_drift_seconds || 0) > 120) warn(`The PC clock is ${Math.abs(st.clock_drift_seconds)} seconds ${st.clock_drift_seconds > 0 ? 'ahead of' : 'behind'} real UTC.`);
+    if (diff !== null && Math.abs(diff) > 0.02) warn(`Your ledger and MT5 disagree by ${formatMoney(Math.abs(diff))}. Usually a hand-logged trade or a gap in history; the next report import can reconcile it.`);
+  }
+
+  const list = document.getElementById('connector-devices');
+  list.innerHTML = '';
+  if (currentDevices.length === 0) {
+    const li = document.createElement('li'); li.textContent = 'No terminals yet — create a token to start.'; list.appendChild(li);
+  }
+  currentDevices.forEach((d) => {
+    const li = document.createElement('li');
+    const row = document.createElement('div'); row.className = 'device-row';
+    const name = document.createElement('span'); name.className = `grow${d.revoked_at ? ' device-revoked' : ''}`; name.textContent = d.label;
+    const meta = document.createElement('span'); meta.className = 'kpi-hint';
+    meta.textContent = d.revoked_at ? 'revoked' : `created ${fmtDay(d.created_at.slice(0, 10))} · last seen ${agoText(d.last_seen_at)}`;
+    row.append(name, meta);
+    if (!d.revoked_at) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'btn btn-ghost btn-sm'; b.textContent = 'Revoke';
+      b.addEventListener('click', () => revokeDevice(d));
+      row.appendChild(b);
+    }
+    li.appendChild(row); list.appendChild(li);
+  });
+}
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); showToast('Copied.'); }
+  catch (_) { showToast('Could not copy automatically — select the text and copy it.', true); }
+}
+
+async function createDevice() {
+  hideError('connector-error');
+  const label = document.getElementById('connector-device-label').value.trim() || 'MT5 terminal';
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  const token = 'cfx_' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  let hash;
+  try {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+    hash = [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch (_) { return showError('connector-error', 'This browser cannot create a secure token here (needs https or localhost).'); }
+
+  const { error } = await supa.from('fx_sync_devices').insert({ account_id: currentAccount.id, label, token_hash: hash });
+  if (error) return showError('connector-error', error.message);
+
+  document.getElementById('connector-token').textContent = token;
+  document.getElementById('connector-token-box').classList.remove('hidden');
+  document.getElementById('connector-device-label').value = '';
+  await loadSyncData(currentAccount.id);
+  renderConnector();
+}
+
+async function revokeDevice(device) {
+  if (!confirm(`Revoke "${device.label}"? That terminal stops syncing immediately.`)) return;
+  const { error } = await supa.from('fx_sync_devices').update({ revoked_at: new Date().toISOString() }).eq('id', device.id);
+  if (error) return showError('connector-error', error.message);
+  await loadSyncData(currentAccount.id);
+  renderConnector();
+  showToast('Token revoked.');
+}
+
+function renderOpenPositions() {
+  const panel = document.getElementById('open-positions-panel');
+  if (!currentSyncStatus) { panel.classList.add('hidden'); return; }
+  panel.classList.remove('hidden');
+  const tbody = document.querySelector('#open-positions-table tbody');
+  tbody.innerHTML = '';
+  const plan = currentPlanState && currentPlanState.started ? currentPlanState : null;
+  const tol = plan ? plan.plan.rules.riskTolerancePct / 100 : 0.3;
+  const equity = currentSyncStatus.equity !== null && currentSyncStatus.equity !== undefined ? Number(currentSyncStatus.equity) : currentBalance();
+
+  let totalRisk = 0;
+  currentOpenPositions.forEach((p) => {
+    const flags = [];
+    const risk = p.risk_at_sl === null || p.risk_at_sl === undefined ? null : Number(p.risk_at_sl);
+    if (p.sl === null || p.sl === undefined) flags.push('no stop');
+    else if (risk !== null && risk <= 0) flags.push('stop locks in profit');
+    if (risk !== null && risk > 0) {
+      totalRisk += risk;
+      if (plan && risk > plan.ticket.riskDollars * (1 + tol)) flags.push(`risk ${formatMoney(risk)} vs plan ${formatMoney(plan.ticket.riskDollars)}`);
+    }
+    const profit = Number(p.profit) || 0;
+    const rNow = risk !== null && risk > 0 ? profit / risk : null;
+
+    const tr = document.createElement('tr');
+    const profitCell = span(formatMoney(profit, true), profit > 0 ? 'win-text' : profit < 0 ? 'loss-text' : '');
+    const flagCell = span(flags.join(' · ') || '—', flags.length ? 'flag-text' : '');
+    [p.symbol, p.direction || '—', Number(p.volume).toFixed(2), p.price_open ?? '—', p.sl ?? '—', p.tp ?? '—', profitCell,
+      risk !== null && risk > 0 ? formatMoney(risk) : '—', rNow === null ? '—' : fmtR(rNow), flagCell].forEach((c) => {
+      const td = document.createElement('td');
+      if (c instanceof HTMLElement) td.appendChild(c); else td.textContent = c;
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+
+  document.getElementById('open-positions-empty').classList.toggle('hidden', currentOpenPositions.length > 0);
+  document.getElementById('open-positions-note').textContent = currentOpenPositions.length
+    ? `${formatMoney(totalRisk)} at risk (${equity > 0 ? ((totalRisk / equity) * 100).toFixed(1) : '?'}% of equity) · synced ${agoText(currentSyncStatus.last_seen_at)}`
+    : `synced ${agoText(currentSyncStatus.last_seen_at)}`;
+}
+
+function renderPairSelect() {
+  const sel = document.getElementById('plan-pair-select');
+  const pv = currentSyncStatus && currentSyncStatus.pip_values;
+  if (!pv || Object.keys(pv).length === 0) { sel.classList.add('hidden'); return; }
+  const keep = sel.value;
+  sel.innerHTML = '';
+  sel.appendChild(new Option('Custom value', ''));
+  Object.keys(pv).sort().forEach((sym) => sel.appendChild(new Option(`${sym} — $${pv[sym]} per pip`, String(pv[sym]))));
+  sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
+  sel.classList.remove('hidden');
+  document.getElementById('pip-hint').textContent = 'Pick a pair to use its exact pip value from your MT5 symbol specifications (in account currency).';
+}
+
+function renderNeedsJournal() {
+  const panel = document.getElementById('needs-journal-panel');
+  const queue = currentTrades.filter((t) => t.external_id && !t.setup_tag && !SizingEngine.isLedgerRow(t)).slice(-10).reverse();
+  panel.classList.toggle('hidden', queue.length === 0);
+  const all = currentTrades.filter((t) => t.external_id && !t.setup_tag && !SizingEngine.isLedgerRow(t)).length;
+  document.getElementById('needs-journal-note').textContent = `${all} synced trade${all === 1 ? '' : 's'} without a setup`;
+  const tbody = document.querySelector('#needs-journal-table tbody');
+  tbody.innerHTML = '';
+  queue.forEach((t) => {
+    const tr = document.createElement('tr');
+    const pnl = Number(t.pnl_amount);
+    const setup = document.createElement('input'); setup.type = 'text'; setup.setAttribute('list', 'setup-tag-options'); setup.placeholder = 'Order Block';
+    const note = document.createElement('input'); note.type = 'text'; note.placeholder = 'optional';
+    const save = document.createElement('button'); save.type = 'button'; save.className = 'btn btn-primary btn-sm'; save.textContent = 'Save';
+    const skip = document.createElement('button'); skip.type = 'button'; skip.className = 'btn btn-ghost btn-sm'; skip.textContent = 'Skip';
+    save.addEventListener('click', () => {
+      if (!setup.value.trim()) { setup.focus(); return; }
+      saveJournal(t, setup.value.trim(), note.value.trim());
+    });
+    skip.addEventListener('click', () => saveJournal(t, 'Untagged', ''));
+    const actions = document.createElement('div'); actions.style.display = 'flex'; actions.style.gap = '6px'; actions.append(save, skip);
+    [t.trade_number, t.trade_date, t.pair || '—', t.direction || '—', span(formatMoney(pnl, true), pnl > 0 ? 'win-text' : pnl < 0 ? 'loss-text' : ''), setup, note, actions].forEach((c) => {
+      const td = document.createElement('td');
+      if (c instanceof HTMLElement) td.appendChild(c); else td.textContent = c;
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+}
+
+async function saveJournal(trade, setup, note) {
+  const patch = { setup_tag: setup };
+  if (note) patch.notes = trade.notes ? `${trade.notes} | ${note}` : note;
+  const { error } = await supa.from('fx_trades').update(patch).eq('id', trade.id);
+  if (error) { showToast(error.message, true); return; }
+  await selectAccount(currentAccount.id);
+}
+
+/** Every 30s: refresh the sync status and open positions; reload everything if the connector added trades. */
+async function pollSync() {
+  if (!currentAccount || (typeof document !== 'undefined' && document.hidden)) return;
+  try {
+    const before = currentSyncStatus ? currentSyncStatus.trades_version : null;
+    await loadSyncData(currentAccount.id);
+    if (before !== null && currentSyncStatus && currentSyncStatus.trades_version !== before) {
+      await selectAccount(currentAccount.id);
+      showToast('MT5: new trades synced.');
+      return;
+    }
+    renderSyncPill(); renderConnector(); renderOpenPositions();
+    if (currentPlanState && currentPlanState.started) renderPairSelect();
+  } catch (err) { console.error('Sync poll failed:', err); }
+}
+
+function wireConnector() {
+  document.getElementById('connector-copy-url').addEventListener('click', () => copyText(document.getElementById('connector-url').textContent));
+  document.getElementById('connector-copy-token').addEventListener('click', () => copyText(document.getElementById('connector-token').textContent));
+  document.getElementById('connector-create-btn').addEventListener('click', createDevice);
 }
 
 function wireChartControls() {
@@ -1028,7 +1295,7 @@ function renderXlsxPreview(trades, duplicateCount, totalParsed, reconciliation, 
       + `so they're correct regardless of that mismatch — but it's worth understanding where the difference came from `
       + `(e.g. the account's starting balance was set manually before this history was imported).`;
     reconcileNote.classList.remove('hidden');
-  } else if (!balancesTrustworthy && trades.some((t) => t.pair !== 'DEPOSIT' && t.pair !== 'CREDIT')) {
+  } else if (!balancesTrustworthy && trades.some((t) => !SizingEngine.isLedgerRow(t))) {
     reconcileNote.textContent = `Couldn't verify these trades' balances against the report's own ledger (row counts didn't line up) — `
       + `falling back to computing from the account's current balance. Double-check the ending balance below against your MT5 report.`;
     reconcileNote.classList.remove('hidden');
@@ -1036,7 +1303,7 @@ function renderXlsxPreview(trades, duplicateCount, totalParsed, reconciliation, 
     reconcileNote.classList.add('hidden');
   }
 
-  const newTradeCount = trades.filter((t) => t.pair !== 'DEPOSIT' && t.pair !== 'CREDIT').length;
+  const newTradeCount = trades.filter((t) => !SizingEngine.isLedgerRow(t)).length;
   const newAdjustmentCount = trades.length - newTradeCount;
 
   let summary = `${totalParsed} closed position(s)/ledger event(s) found — ${duplicateCount} already imported (skipped), ${newTradeCount} new trade(s)`;
@@ -1051,7 +1318,7 @@ function renderXlsxPreview(trades, duplicateCount, totalParsed, reconciliation, 
   tbody.innerHTML = '';
   trades.forEach((t) => {
     const tr = document.createElement('tr');
-    const isAdjustment = t.pair === 'DEPOSIT' || t.pair === 'CREDIT';
+    const isAdjustment = SizingEngine.isLedgerRow(t);
     const resultClass = isAdjustment ? '' : t.result === 'win' ? 'win-text' : t.result === 'loss' ? 'loss-text' : '';
     const cells = [
       t.trade_date, t.pair, t.direction || '—',
@@ -1126,6 +1393,7 @@ function tradeRow(t, full) {
         t.trade_number, t.trade_date, t.pair || '—', t.direction || '—', dash(t.stop_loss_pips),
         span(t.result, resultClass), dash(t.pips_result), pctOrDash(t.risk_pct_used),
         t.position_units?.toLocaleString() || '—', formatMoney(t.pnl_amount, true), formatMoney(t.balance_after),
+        t.opened_at ? (SizingEngine.sessionForUTC(t.opened_at) || '—') : '—',
         checklistScoreCell(t.checklist),
       ]
     : [

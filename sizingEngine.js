@@ -166,7 +166,7 @@ function computeRealizedStats(trades) {
  *   untagged trades always last regardless of their number.
  */
 function computeStatsBySetup(trades) {
-  const realTrades = trades.filter((t) => t.pair !== 'DEPOSIT' && t.pair !== 'CREDIT');
+  const realTrades = trades.filter((t) => !isLedgerRow(t));
   const groups = new Map();
 
   for (const t of realTrades) {
@@ -709,7 +709,7 @@ function computeChecklistScore(checklist) {
 
 /** Deposit/credit ledger rows share the trades table but aren't trades. */
 function isLedgerRow(t) {
-  return t.pair === 'DEPOSIT' || t.pair === 'CREDIT';
+  return t.pair === 'DEPOSIT' || t.pair === 'WITHDRAWAL' || t.pair === 'CREDIT' || t.pair === 'ADJUSTMENT';
 }
 
 /**
@@ -1091,6 +1091,29 @@ function evaluatePlan(trades, startingBalance, planIn, today) {
   };
 }
 
+/**
+ * Trading sessions (ICT killzones), as New York wall-clock hours [from, to). Using New York time means
+ * daylight saving is handled by the time-zone database, not by hand. Edit the hours to match your own.
+ */
+const SESSIONS = [
+  { id: 'asian', label: 'Asian', from: 20, to: 24 },
+  { id: 'london', label: 'London open', from: 2, to: 5 },
+  { id: 'ny', label: 'NY open', from: 7, to: 10 },
+  { id: 'lclose', label: 'London close', from: 10, to: 12 },
+];
+
+/** Session label for a UTC instant (ISO string or Date); 'Off-hours' outside the windows; null if unparseable. */
+function sessionForUTC(when) {
+  if (!when) return null;
+  const d = new Date(when);
+  if (isNaN(d.getTime())) return null;
+  const part = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' })
+    .formatToParts(d).find((p) => p.type === 'hour');
+  const h = Number(part.value) % 24;
+  const s = SESSIONS.find((x) => h >= x.from && h < x.to);
+  return s ? s.label : 'Off-hours';
+}
+
 const SizingEngine = {
   suggestModelDefaults,
   computeNextRisk,
@@ -1103,6 +1126,8 @@ const SizingEngine = {
   computeRealizedStats,
   computeStatsBySetup,
   isLedgerRow,
+  SESSIONS,
+  sessionForUTC,
   estimateRiskPct,
   computeRMultiples,
   computeEquitySeries,

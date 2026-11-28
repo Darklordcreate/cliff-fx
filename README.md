@@ -408,6 +408,27 @@ wrong day and the weekly meter in the wrong week.
 and after losses), an action at the split point, setup-leg grouping, and the
 MT5 connector.
 
+## MT5 connector (v13)
+
+A read-only link from MT5 to the app, so trades log themselves. Full guide: `connector/SETUP.md`.
+
+- **What runs where.** `connector/CliffFxSync.mq5` (an Expert Advisor with no trading functions) sends a snapshot every ~30 s to the
+  `mt5-sync` Supabase Edge Function, which writes to your database. Source of the function is in `connector/edge/`.
+- **Settings -> MT5 connector:** create/revoke terminal tokens (stored as hashes), live status, broker time vs UTC, the session right now,
+  and a check of your ledger balance against MT5's.
+- **Top bar:** an MT5 live / delayed / offline indicator. The app reloads by itself when new trades arrive.
+- **Open positions (Plan screen):** live positions with the dollars at risk to the stop (from MT5's own calculator), floating P/L, R now,
+  and flags for no stop, a stop that locks in profit, or risk above the plan.
+- **Trade log -> Needs journal:** synced trades with no setup, taggable in seconds.
+- **Plan ticket pair picker:** exact pip values from MT5, so lots are right for JPY, CAD and AUD pairs too.
+- **Real times and sessions:** synced trades get UTC open/close times, a Session column, and per-trade MFE/MAE (how far it ran for and
+  against you). The study of stops/targets/partials on that data is not built yet.
+- **Ledger types:** withdrawals and other balance adjustments are recognised as ledger rows, like deposits and credits.
+
+**Status.** The server logic (clock measurement, validation, dedup, adoption of hand-logged trades, balance chain, parity with the xlsx
+importer on your real report) and the app screens are covered by tests. Two things have not run anywhere yet: the EA has not been compiled
+in MetaEditor, and the deployed function has not received a real payload.
+
 ## Running it
 
 This is a static site — no build step. Two options:
