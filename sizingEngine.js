@@ -345,11 +345,22 @@ function clamp(n, min, max) {
  * @param {string} symbol e.g. 'EURUSD', 'gbpjpy'
  * @returns {number|null}
  */
+const FOREX_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'NZD', 'CAD', 'CHF', 'SEK', 'NOK', 'DKK', 'PLN', 'TRY', 'ZAR', 'MXN', 'SGD', 'HKD', 'CNH']);
+
+/**
+ * "EURUSD", "EURUSD.P", "EURUSDm", "EURUSD#" -> "EURUSD" when the first six letters are two known currencies;
+ * null for anything else (metals, indices, crypto). Brokers add suffixes; the pip maths must not care.
+ */
+function forexBase(symbol) {
+  const m = String(symbol || '').trim().toUpperCase().match(/^([A-Z]{3})([A-Z]{3})/);
+  if (!m || !FOREX_CURRENCIES.has(m[1]) || !FOREX_CURRENCIES.has(m[2])) return null;
+  return m[1] + m[2];
+}
+
 function detectPipDecimal(symbol) {
-  if (!symbol) return null;
-  const s = symbol.trim().toLowerCase();
-  if (!/^[a-z]{6}$/.test(s)) return null;
-  return s.includes('jpy') ? 0.01 : 0.0001;
+  const base = forexBase(symbol);
+  if (!base) return null;
+  return base.endsWith('JPY') ? 0.01 : 0.0001;
 }
 
 /**
@@ -437,7 +448,8 @@ function extractMt5PositionsRows(sheetRows) {
 function estimateRiskPct({ symbol, units, stopLossPips, pipDecimal, profit, pipsResult, balanceBefore }) {
   if (!balanceBefore || balanceBefore <= 0 || !stopLossPips) return null;
   let usdPerPip = null;
-  if (String(symbol).toLowerCase().endsWith('usd')) usdPerPip = units * pipDecimal;
+  const base = forexBase(symbol);
+  if (base && base.endsWith('USD')) usdPerPip = units * pipDecimal;
   else if (Math.abs(pipsResult) >= 3 && profit) usdPerPip = Math.abs(profit / pipsResult);
   if (usdPerPip === null || !isFinite(usdPerPip) || usdPerPip <= 0) return null;
   return round2((stopLossPips * usdPerPip / balanceBefore) * 100);
@@ -1120,6 +1132,7 @@ const SizingEngine = {
   computePositionUnits,
   computePnl,
   detectPipDecimal,
+  forexBase,
   classifyWinRateBand,
   riskAmountToPct,
   riskPctToAmount,

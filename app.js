@@ -79,7 +79,13 @@ async function enterApp() {
   if (accounts.length === 0) {
     openNewAccountModal(true);
   } else {
-    await selectAccount(accounts[0].id);
+    // Reopen the account you were last on (a reload used to jump back to the oldest account).
+    let startId = accounts[0].id;
+    try {
+      const saved = localStorage.getItem('cliffSelectedAccount');
+      if (saved && accounts.some((a) => a.id === saved)) startId = saved;
+    } catch (_) { /* storage unavailable: fall back to the first account */ }
+    await selectAccount(startId);
   }
 }
 
@@ -152,6 +158,7 @@ async function selectAccount(accountId) {
   currentAccount = accounts.find((a) => a.id === accountId);
   if (!currentAccount) return;
   document.getElementById('account-select').value = accountId;
+  try { localStorage.setItem('cliffSelectedAccount', accountId); } catch (_) { /* storage unavailable */ }
 
   const [{ data: settings }, { data: trades }] = await Promise.all([
     supa.from('fx_model_settings').select('*').eq('account_id', accountId).single(),
@@ -926,7 +933,7 @@ function renderConnector() {
     cell('MT5 balance', st.balance !== null && st.balance !== undefined ? formatMoney(st.balance) : '—',
       diff === null ? '' : Math.abs(diff) <= 0.02 ? 'matches your ledger' : `your ledger is ${formatMoney(Math.abs(diff))} ${diff > 0 ? 'below' : 'above'} MT5`);
     cell('Last sync result', `${lr.inserted ?? 0} new · ${lr.adopted ?? 0} linked`,
-      `${lr.skipped_existing ?? 0} already stored${lr.skipped_older ? ` · ${lr.skipped_older} older skipped` : ''}${lr.rejected ? ` · ${lr.rejected} rejected` : ''}`);
+      `EA sent ${lr.closed_received ?? 0} closed trades and ${lr.ledger_received ?? 0} deposits/withdrawals · ${lr.skipped_existing ?? 0} already stored${lr.enriched ? ` · ${lr.enriched} filled in` : ''}${lr.skipped_older ? ` · ${lr.skipped_older} older skipped` : ''}${lr.rejected ? ` · ${lr.rejected} rejected` : ''}`);
 
     if (secs > 900) warn(`No sync for ${agoText(st.last_seen_at).replace(' ago', '')}. Is MT5 running with the EA attached and Algo Trading on?`);
     if (st.offset_agrees === false) warn("The PC's own time-zone setting disagrees with the broker offset measured against real UTC. Sessions use the measured offset; check the PC's clock and time zone.");
