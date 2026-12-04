@@ -1726,7 +1726,7 @@ function wireSettingsForm() {
   document.getElementById('save-settings-btn').addEventListener('click', async () => {
     hideError('settings-error');
     const name = document.getElementById('settings-account-name').value.trim();
-    const startingBalance = parseFloat(document.getElementById('settings-starting-balance').value);
+    const startingBalance = isMt5Synced() ? Number(currentAccount.starting_balance) : parseFloat(document.getElementById('settings-starting-balance').value);
     const baseRisk = parseFloat(document.getElementById('settings-base-risk').value);
     const maxRisk = parseFloat(document.getElementById('settings-max-risk').value);
     const step = parseFloat(document.getElementById('settings-escalation-step').value);
@@ -1791,9 +1791,19 @@ function updateSettingsDollarHints() {
   hint('settings-max-risk', 'hint-max-risk', ' at today\'s balance');
 }
 
+/** True when this account's ledger comes from the MT5 connector (its balances are the broker's, not ours to recompute). */
+function isMt5Synced() {
+  return !!(currentSyncStatus && currentSyncStatus.mt5_login);
+}
+
 function renderSettingsForm() {
   document.getElementById('settings-account-name').value = currentAccount.name;
   document.getElementById('settings-starting-balance').value = currentAccount.starting_balance;
+  const synced = isMt5Synced();
+  document.getElementById('settings-starting-balance').disabled = synced;
+  document.getElementById('starting-balance-note').textContent = synced
+    ? 'Locked: this account is synced from MT5, so every balance comes from your broker. Changing this would overwrite them.'
+    : "Editing this recalculates every logged trade's running balance to match.";
   document.getElementById('settings-win-rate').value = Math.round(currentSettings.assumed_win_rate * 100);
   document.getElementById('settings-rr').value = currentSettings.reward_risk_ratio;
   document.getElementById('settings-base-risk').value = currentSettings.base_risk_pct;
